@@ -2853,35 +2853,71 @@ static void UnwrapDeclarator(
     ioInfo->initializer = initDeclarator.initializer;
 }
 
-// Either a single declaration, or a group of them
+static void CompleteDecl(
+    Parser* parser,
+    Decl* decl,
+    ContainerDecl* containerDecl,
+    Modifiers modifiers,
+    Scope* modifierScope);
+
+// Either a single declaration, or a group of them that share a type specifier and modifiers,
+// such as `static int a, b;`.
+//
+// The builder leaves a single declaration for its caller to complete, but it completes each
+// member of a group, attaching the shared modifiers and adding the member to `containerDecl`, as
+// soon as the member joins the group, because the initializer of a later declarator can refer to
+// the variables of the earlier ones. Consider this example:
+//
+//     int j = buf[0], k = j < 2;
+//
+// While the parser parses a function body, `tryParseGenericApp` looks `j` up to decide whether
+// `<` starts generic arguments, so `j` must already be visible to lookup when the parser reaches
+// the initializer of `k`.
 struct DeclGroupBuilder
 {
+    Parser* parser = nullptr;
+    ContainerDecl* containerDecl = nullptr;
+    Modifiers* modifiers = nullptr;
     SourceLoc startPosition;
     Decl* decl = nullptr;
     DeclGroup* group = nullptr;
-    ASTBuilder* astBuilder = nullptr;
 
-    // Add a new declaration to the potential group
+    // Turn the declaration added so far, if any, into the first member of a group. The parser
+    // calls this before it parses a further declarator of the group, which can refer to the
+    // members before it.
+    void startGroup()
+    {
+        if (group)
+            return;
+
+        group = parser->astBuilder->create<DeclGroup>();
+        group->loc = startPosition;
+
+        // We are going to add the same modifiers to *all* of these declarations,
+        // so we want to give later passes a way to detect which modifiers
+        // were shared, vs. which ones are specific to a single declaration.
+        auto sharedModifiers = parser->astBuilder->create<SharedModifiers>();
+        sharedModifiers->next = modifiers->first;
+        modifiers->first = sharedModifiers;
+
+        if (decl)
+        {
+            addGroupMember(decl);
+            decl = nullptr;
+        }
+    }
+
     void addDecl(Decl* newDecl)
     {
         SLANG_ASSERT(newDecl);
 
         if (decl)
-        {
-            group = astBuilder->create<DeclGroup>();
-            group->loc = startPosition;
-            group->decls.add(decl);
-            decl = nullptr;
-        }
+            startGroup();
 
         if (group)
-        {
-            group->decls.add(newDecl);
-        }
+            addGroupMember(newDecl);
         else
-        {
             decl = newDecl;
-        }
     }
 
     DeclBase* getResult()
@@ -2889,6 +2925,15 @@ struct DeclGroupBuilder
         if (group)
             return group;
         return decl;
+    }
+
+private:
+    // Add `member` to the group and complete it with the shared modifiers. Completing it adds it
+    // to `containerDecl`, so the declarators that follow can look it up.
+    void addGroupMember(Decl* member)
+    {
+        group->decls.add(member);
+        CompleteDecl(parser, member, containerDecl, *modifiers, nullptr);
     }
 };
 
@@ -3735,8 +3780,10 @@ static DeclBase* ParseDeclaratorDecl(
     // but the common case will be when we have just a single
     // declaration
     DeclGroupBuilder declGroupBuilder;
+    declGroupBuilder.parser = parser;
+    declGroupBuilder.containerDecl = containerDecl;
+    declGroupBuilder.modifiers = &modifiers;
     declGroupBuilder.startPosition = startPosition;
-    declGroupBuilder.astBuilder = parser->astBuilder;
 
     // The type specifier may include a declaration. E.g.,
     // it might declare a `struct` type.
@@ -3808,6 +3855,11 @@ static DeclBase* ParseDeclaratorDecl(
         }
     }
 
+
+    // A declarator follows, so a type that the type specifier declares is the first member of a
+    // group, and its name is visible in the initializer of that declarator.
+    if (typeSpec.decl)
+        declGroupBuilder.startGroup();
 
     InitDeclarator initDeclarator = parseInitDeclarator(parser, kDeclaratorParseOptions_None);
 
@@ -3910,6 +3962,8 @@ static DeclBase* ParseDeclaratorDecl(
             parser->isRecovering = false;
             return declGroupBuilder.getResult();
         }
+
+        declGroupBuilder.startGroup();
 
         // expect another variable declaration...
         initDeclarator = parseInitDeclarator(parser, kDeclaratorParseOptions_None);
@@ -6071,27 +6125,11 @@ static DeclBase* ParseDeclWithModifiers(
         break;
     }
 
-    if (decl)
+    // A `DeclGroup` comes from `ParseDeclaratorDecl`, whose `DeclGroupBuilder` has already
+    // completed every member, so only a single declaration is left to complete here.
+    if (auto dd = as<Decl>(decl))
     {
-        if (auto dd = as<Decl>(decl))
-        {
-            CompleteDecl(parser, dd, containerDecl, modifiers, modifierScope);
-        }
-        else if (auto declGroup = as<DeclGroup>(decl))
-        {
-            // We are going to add the same modifiers to *all* of these declarations,
-            // so we want to give later passes a way to detect which modifiers
-            // were shared, vs. which ones are specific to a single declaration.
-
-            auto sharedModifiers = parser->astBuilder->create<SharedModifiers>();
-            sharedModifiers->next = modifiers.first;
-            modifiers.first = sharedModifiers;
-
-            for (auto subDecl : declGroup->decls)
-            {
-                CompleteDecl(parser, subDecl, containerDecl, modifiers, nullptr);
-            }
-        }
+        CompleteDecl(parser, dd, containerDecl, modifiers, modifierScope);
     }
     return decl;
 }
